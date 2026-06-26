@@ -1328,12 +1328,49 @@ def run_conversation(
                     if isinstance(getattr(agent, "client", None), Mock):
                         _use_streaming = False
 
+                def _pre_api_call_context_guard(api_messages, agent, messages, system_message, active_system_prompt):
+                    """Check context before API call. If messages exceed model limit - 2K, force compress."""
+                    _compressor = getattr(agent, 'context_compressor', None)
+                    _ctx_limit = getattr(_compressor, 'context_length', 0) if _compressor else 0
+                    if _ctx_limit <= 0:
+                        return False
+                    _est = estimate_request_tokens_rough(
+                        messages,
+                        system_prompt=active_system_prompt or "",
+                        tools=agent.tools or None,
+                    )
+                    _safety_margin = 2048
+                    if _est > _ctx_limit - _safety_margin:
+                        logger.warning(
+                            "Context guard: ~%s tokens exceeds %s limit (margin %s) — forcing compression before API call",
+                            f"{_est:,}", f"{_ctx_limit:,}", f"{_safety_margin:,}",
+                        )
+                        agent._buffer_status(f"🗜️ Context ~{_est:,} tokens near limit — compressing before API call...")
+                        _orig_len = len(messages)
+                        messages[:], active_system_prompt = agent._compress_context(
+                            messages, system_message, approx_tokens=_est,
+                            task_id=effective_task_id,
+                        )
+                        conversation_history = None
+                        logger.info(
+                            "Context guard: compressed %d -> %d messages", _orig_len, len(messages),
+                        )
+                        return True  # caller should re-loop
+                    return False
+
                 def _perform_api_call(next_api_kwargs):
                     if _use_streaming:
                         return agent._interruptible_streaming_api_call(
                             next_api_kwargs, on_first_delta=_stop_spinner
                         )
                     return agent._interruptible_api_call(next_api_kwargs)
+
+                _guard_compressed = _pre_api_call_context_guard(
+                    api_messages, agent, messages, system_message, active_system_prompt
+                )
+                if _guard_compressed:
+                    restart_with_compressed_messages = True
+                    break
 
                 response = _perform_api_call(api_kwargs)
                 
@@ -4166,16 +4203,18 @@ def run_conversation(
                     fallback = getattr(agent, '_last_content_with_tools', None)
                     if fallback and getattr(agent, '_last_content_tools_all_housekeeping', False):
                         _turn_exit_reason = "fallback_prior_turn_content"
-                        logger.info("Empty follow-up after tool calls — using prior turn content as final response")
-                        agent._emit_status("↻ Empty response after tool calls — using earlier content as final answer")
+                        logger.info("Empty follow-up after tool calls — emitting 'processing interrupted' instead of reusing prior turn content")
+                        agent._emit_status("↻ Empty response after tool calls — emitting 'processing interrupted' instead of reusing prior turn content")
                         agent._last_content_with_tools = None
                         agent._last_content_tools_all_housekeeping = False
                         agent._empty_content_retries = 0
-                        # Do NOT modify the assistant message content — the
-                        # old code injected "Calling the X tools..." which
-                        # poisoned the conversation history.  Just use the
-                        # fallback text as the final response and break.
-                        final_response = agent._strip_think_blocks(fallback).strip()
+                        # R1: Do NOT reuse prior turn content as final response.
+                        # Prior turn content can contain instruction-like text
+                        # (e.g. "Use the results below...") or placeholder SHAs
+                        # that were never meant as user-facing output.  Emit a
+                        # neutral retry indicator instead so the user knows the
+                        # agent stalled without receiving poisoned output.
+                        final_response = "(processing interrupted -- retry)"
                         agent._response_was_previewed = True
                         break
 
