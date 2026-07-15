@@ -35,6 +35,9 @@ from tools.delegate_tool import (
     _resolve_child_credential_pool,
     _resolve_delegation_credentials,
     _inherit_parent_base_url,
+    _resolve_child_base_url,
+    _get_denied_hosts,
+    _check_spawn_safety,
 )
 
 
@@ -3153,6 +3156,149 @@ class TestFallbackModelInheritance(unittest.TestCase):
 
         _, kwargs = MockAgent.call_args
         self.assertIsNone(kwargs["fallback_model"])
+
+
+class TestDeniedHosts(unittest.TestCase):
+    """Host-separation guard: delegation.denied_hosts (off by default)."""
+
+    @patch("tools.delegate_tool._load_config")
+    def test_denylist_empty_by_default(self, mock_cfg):
+        mock_cfg.return_value = {}
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DELEGATION_DENIED_HOSTS", None)
+            self.assertEqual(_get_denied_hosts(), frozenset())
+
+    @patch("tools.delegate_tool._load_config")
+    def test_denylist_parses_hosts_and_urls(self, mock_cfg):
+        # Mix of bare hostnames and full URLs; both collapse to the hostname.
+        mock_cfg.return_value = {
+            "denied_hosts": [
+                "api.example.com",
+                "https://internal.gw.local/v1",
+                "HTTP://Upper.Case.Host/api",
+            ]
+        }
+        self.assertEqual(
+            _get_denied_hosts(),
+            frozenset({"api.example.com", "internal.gw.local", "upper.case.host"}),
+        )
+
+    @patch("tools.delegate_tool._load_config")
+    def test_denylist_accepts_single_string(self, mock_cfg):
+        mock_cfg.return_value = {"denied_hosts": "api.example.com"}
+        self.assertEqual(_get_denied_hosts(), frozenset({"api.example.com"}))
+
+    @patch("tools.delegate_tool._load_config")
+    def test_denylist_ignores_invalid_type(self, mock_cfg):
+        mock_cfg.return_value = {"denied_hosts": 123}
+        self.assertEqual(_get_denied_hosts(), frozenset())
+
+    @patch("tools.delegate_tool._load_config")
+    def test_denylist_env_fallback(self, mock_cfg):
+        mock_cfg.return_value = {}
+        with patch.dict(
+            os.environ,
+            {"DELEGATION_DENIED_HOSTS": "a.example.com, b.example.com"},
+        ):
+            self.assertEqual(
+                _get_denied_hosts(),
+                frozenset({"a.example.com", "b.example.com"}),
+            )
+
+    @patch("tools.delegate_tool._load_config")
+    def test_error_none_when_empty(self, mock_cfg):
+        mock_cfg.return_value = {}
+        self.assertIsNone(_check_spawn_safety("https://api.example.com/v1"))
+
+    @patch("tools.delegate_tool._load_config")
+    def test_error_none_when_allowed(self, mock_cfg):
+        mock_cfg.return_value = {"denied_hosts": ["blocked.example.com"]}
+        self.assertIsNone(_check_spawn_safety("https://allowed.example.com/v1"))
+
+    @patch("tools.delegate_tool._load_config")
+    def test_error_message_when_denied(self, mock_cfg):
+        mock_cfg.return_value = {"denied_hosts": ["api.example.com"]}
+        msg = _check_spawn_safety("https://api.example.com/v1")
+        self.assertIsNotNone(msg)
+        self.assertIn("api.example.com", msg)
+        self.assertIn("denied_hosts", msg)
+
+    @patch("tools.delegate_tool._load_config")
+    def test_no_substring_bypass(self, mock_cfg):
+        # A look-alike host must NOT match an exact denylist entry.
+        mock_cfg.return_value = {"denied_hosts": ["api.example.com"]}
+        self.assertIsNone(
+            _check_spawn_safety("https://api.example.com.evil.test/v1")
+        )
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_delegate_task_blocks_denied_host(self, mock_creds, mock_cfg):
+        """delegate_task refuses to spawn (no child built) when host is denied."""
+        mock_cfg.return_value = {"denied_hosts": ["openrouter.ai"]}
+        mock_creds.return_value = {
+            "model": None, "provider": None,
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": None, "api_mode": None,
+        }
+        parent = _make_mock_parent(depth=0)
+        with patch("run_agent.AIAgent") as MockAgent:
+            out = delegate_task(goal="do work", parent_agent=parent)
+            MockAgent.assert_not_called()  # blocked before any child construction
+        payload = json.loads(out)
+        self.assertIn("error", payload)
+        self.assertIn("openrouter.ai", payload["error"])
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_delegate_task_blocks_inherited_parent_host(self, mock_creds, mock_cfg):
+        """With no base_url override, the parent's inherited host is checked."""
+        mock_cfg.return_value = {"denied_hosts": ["openrouter.ai"]}
+        mock_creds.return_value = {
+            "model": None, "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None,
+        }
+        parent = _make_mock_parent(depth=0)  # base_url = https://openrouter.ai/api/v1
+        with patch("run_agent.AIAgent") as MockAgent:
+            out = delegate_task(goal="do work", parent_agent=parent)
+            MockAgent.assert_not_called()
+        self.assertIn("error", json.loads(out))
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_delegate_task_allows_when_host_not_denied(self, mock_creds, mock_cfg):
+        """A non-matching host spawns normally (guard is transparent)."""
+        mock_cfg.return_value = {"denied_hosts": ["some.other.host"]}
+        mock_creds.return_value = {
+            "model": None, "provider": None, "base_url": None,
+            "api_key": None, "api_mode": None,
+        }
+        parent = _make_mock_parent(depth=0)
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done", "completed": True, "api_calls": 1
+            }
+            MockAgent.return_value = mock_child
+            out = delegate_task(goal="do work", parent_agent=parent)
+            MockAgent.assert_called()  # not blocked
+        self.assertNotIn("error", json.loads(out))
+
+    def test_resolve_child_base_url_prefers_override(self):
+        parent = _make_mock_parent(depth=0)
+        self.assertEqual(
+            _resolve_child_base_url(parent, "https://override.host/v1"),
+            "https://override.host/v1",
+        )
+
+    def test_resolve_child_base_url_inherits_parent(self):
+        parent = _make_mock_parent(depth=0)
+        parent._client_kwargs = {}
+        parent.client = None
+        self.assertEqual(
+            _resolve_child_base_url(parent, None),
+            "https://openrouter.ai/api/v1",
+        )
 
 
 if __name__ == "__main__":

@@ -207,6 +207,26 @@ A positive value enforces a hard wall-clock limit on each child; `0` or a negati
 With a hard cap configured, if a subagent times out having made **zero** API calls (usually: provider unreachable, auth failure, or tool-schema rejection), `delegate_task` writes a structured diagnostic to `~/.hermes/logs/subagent-timeout-<session>-<timestamp>.log` containing the subagent's config snapshot, credential-resolution trace, and any early error messages. Much easier to root-cause than the previous silent-timeout behavior.
 :::
 
+## Host-Separation Guard (`denied_hosts`)
+
+By default, subagents inherit the **parent's endpoint** — every child calls the same host the parent does. That is usually what you want, but some deployments need a guarantee that delegation never fans out onto a particular host: a metered or expensive endpoint, an internal single-point-of-failure gateway you don't want N children hammering in parallel, or the parent's own host when policy requires provider separation for resilience.
+
+`delegation.denied_hosts` is an **opt-in denylist** of hostnames. When the resolved child endpoint's host matches an entry, `delegate_task` refuses to spawn and returns a recoverable error the model can act on — the check runs **once, before any child is constructed**, so a denied spawn costs zero API tokens.
+
+```yaml
+delegation:
+  denied_hosts:
+    - api.expensive-provider.com     # never fan out onto the metered host
+    - internal-gateway.corp.local    # protect a SPOF gateway from parallel load
+```
+
+- **Off by default:** an empty or unset list means no restriction — delegation behaves exactly as before.
+- **Exact-hostname match:** entries are compared as whole, lowercased hostnames (same rule as the rest of Hermes' endpoint routing), so `api.example.com` does **not** match a look-alike like `api.example.com.evil.test`. List each host you mean to block.
+- **Accepts hosts or URLs:** you can list a bare hostname (`api.example.com`) or a full URL (`https://api.example.com/v1`); both normalise to the hostname.
+- **Env override:** `DELEGATION_DENIED_HOSTS` (comma- or whitespace-separated) is honored when the config key is unset.
+
+To keep delegating while a host is denied, point delegation at a different endpoint with `delegation.provider` or `delegation.base_url` (see [Configuration](#configuration)).
+
 ## Monitoring Running Subagents (`/agents`)
 
 The TUI ships a `/agents` overlay (alias `/tasks`) that turns recursive `delegate_task` fan-out into a first-class audit surface:
@@ -287,6 +307,7 @@ delegation:
   # max_concurrent_children: 3              # Parallel children per batch (default: 3)
   # max_spawn_depth: 1                      # Tree depth (floor 1, no ceiling, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3+ for deeper trees.
   # orchestrator_enabled: true              # Disable to force all children to leaf role.
+  # denied_hosts: []                  # Off by default. Hostnames on which subagents may NOT be spawned (host-separation / SPOF safety). See "Host-Separation Guard" above.
   model: "google/gemini-3-flash-preview"             # Optional provider/model override
   provider: "openrouter"                             # Optional built-in provider
   api_mode: anthropic_messages                       # optional; auto-detected from base_url for anthropic_messages endpoints

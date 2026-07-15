@@ -520,6 +520,77 @@ def _get_orchestrator_enabled() -> bool:
     return True
 
 
+def _get_denied_hosts() -> frozenset:
+    """Hosts on which subagents may NOT be spawned (host-separation safety).
+
+    Reads ``delegation.denied_hosts`` (a list of hostnames or base URLs),
+    falling back to the ``DELEGATION_DENIED_HOSTS`` env var (comma- or
+    whitespace-separated). Each entry is normalised through
+    ``base_url_hostname`` so operators can list either a bare host
+    (``api.example.com``) or a full URL (``https://api.example.com/v1``); both
+    collapse to the same lowercased hostname used for the exact-match compare in
+    ``_check_spawn_safety``.
+
+    Default: empty set — the guard is OFF and delegation behaves exactly as
+    before. This is opt-in: an operator turns it on to guarantee subagents never
+    fan out onto a specific endpoint (a metered/expensive host, an internal
+    single-point-of-failure gateway, or the parent's own host when policy
+    requires provider separation).
+
+    Exact-hostname matching mirrors ``base_url_hostname``'s design: a substring
+    check would let ``api.example.com.evil.test`` slip past a
+    ``api.example.com`` entry, so we compare whole hostnames only.
+    """
+    cfg = _load_config()
+    raw = cfg.get("denied_hosts")
+    entries: List[str] = []
+    if isinstance(raw, str):
+        entries = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        entries = [str(x) for x in raw]
+    elif raw is not None:
+        logger.warning(
+            "delegation.denied_hosts=%r is not a string or list; ignoring",
+            raw,
+        )
+    if not entries:
+        env_val = os.getenv("DELEGATION_DENIED_HOSTS")
+        if env_val:
+            entries = env_val.replace(",", " ").split()
+    hosts = {h for e in entries if (h := base_url_hostname(e))}
+    return frozenset(hosts)
+
+
+def _check_spawn_safety(base_url: Optional[str]) -> Optional[str]:
+    """Return a recoverable error string if spawning on ``base_url`` is denied.
+
+    The single host-separation gate: returns ``None`` when the denylist is empty
+    (the default) or the resolved host is allowed, so the hot path costs one
+    ``_load_config()`` and a set membership test. Called once per
+    ``delegate_task`` (the whole batch shares one resolved endpoint) BEFORE any
+    child is constructed, so a denied spawn is refused with zero API cost and the
+    model sees a message it can act on.
+    """
+    denied = _get_denied_hosts()
+    if not denied:
+        return None
+    host = base_url_hostname(base_url or "")
+    if host and host in denied:
+        logger.warning(
+            "Subagent spawn blocked: target host %r is in "
+            "delegation.denied_hosts.",
+            host,
+        )
+        return (
+            f"Subagent spawn blocked: target host '{host}' is listed in "
+            "delegation.denied_hosts (host-separation / SPOF safety). "
+            "Route delegation to a different endpoint (set delegation.provider "
+            "or delegation.base_url in config.yaml) or remove the host from the "
+            "denylist."
+        )
+    return None
+
+
 def _get_inherit_mcp_toolsets() -> bool:
     """Whether narrowed child toolsets should keep the parent's MCP toolsets."""
     cfg = _load_config()
@@ -1041,6 +1112,22 @@ def _inherit_parent_base_url(parent_agent, fallback_base_url: Optional[str]) -> 
     return fallback_base_url or None
 
 
+def _resolve_child_base_url(
+    parent_agent, override_base_url: Optional[str]
+) -> Optional[str]:
+    """Resolve the endpoint a child agent will actually call.
+
+    A delegation config ``base_url`` override wins; otherwise the child inherits
+    the parent's live endpoint (via ``_inherit_parent_base_url``, which prefers
+    the active client over a possibly-stale ``parent_agent.base_url``). Factored
+    out so the host-separation pre-check in ``delegate_task`` and the child
+    construction in ``_build_child_agent`` compute the same target host.
+    """
+    if override_base_url:
+        return override_base_url
+    return _inherit_parent_base_url(parent_agent, parent_agent.base_url)
+
+
 def _build_child_agent(
     task_index: int,
     goal: str,
@@ -1198,9 +1285,7 @@ def _build_child_agent(
     # Resolve effective credentials: config override > parent inherit
     effective_model = model or parent_agent.model
     effective_provider = override_provider or getattr(parent_agent, "provider", None)
-    effective_base_url = override_base_url or parent_agent.base_url
-    if not override_base_url:
-        effective_base_url = _inherit_parent_base_url(parent_agent, effective_base_url)
+    effective_base_url = _resolve_child_base_url(parent_agent, override_base_url)
     effective_api_key = override_api_key or parent_api_key
     # Bug #20558 / PR #20563: api_mode must NOT be inherited when the child uses a
     # different provider than the parent — each provider has its own API surface
@@ -2453,6 +2538,16 @@ def delegate_task(
         creds = _resolve_delegation_credentials(cfg, parent_agent)
     except ValueError as exc:
         return tool_error(str(exc))
+
+    # Host-separation guard (off by default): refuse to spawn subagents whose
+    # resolved endpoint host is on delegation.denied_hosts. Checked once here —
+    # the whole batch inherits one endpoint — before any child is built, so a
+    # denied spawn costs nothing and returns a recoverable error.
+    spawn_unsafe = _check_spawn_safety(
+        _resolve_child_base_url(parent_agent, creds["base_url"])
+    )
+    if spawn_unsafe:
+        return tool_error(spawn_unsafe)
 
     # Normalize to task list
     max_children = _get_max_concurrent_children()
